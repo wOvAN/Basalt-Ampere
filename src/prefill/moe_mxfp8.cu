@@ -5,6 +5,8 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "basalt/kernels/narrow_bf16.cuh"
+
 #include <atomic>
 #include <cstdlib>
 
@@ -38,7 +40,7 @@ void ck(const char* what) {
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
-#if BASALT_CUDA_CC >= 89
+#if BASALT_CUDA_CC >= 86
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -54,6 +56,12 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
+// a UE8M0 scale byte (one per 32 values) as a float: 2^(u-127), u=0 the subnormal 2^-127, u=0xFF the zero
+__device__ __forceinline__ float ue8m0_f(unsigned u) {
+    if (u == 0xFFu) return 0.0f;
+    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
+}
+
 #if BASALT_CUDA_CC >= 100
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
@@ -66,13 +74,18 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
-#else
-__device__ __forceinline__ float ue8m0_f(unsigned u) {
-    if (u == 0xFFu) return 0.0f;
-    return u == 0u ? __uint_as_float(0x00400000u) : __uint_as_float(u << 23);
-}
+#elif BASALT_CUDA_CC >= 89
 __device__ __forceinline__ void mma_e4m3_ada(float (&d)[4], const unsigned* a, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#else
+// sm_86: no FP8 tensor cores.  The E4M3 codes go to bf16 exactly (e4m3x2_bf16x2, narrow_bf16.cuh) and the product
+// runs on the bf16 tensor cores the window path already uses; the mma is m16n8k16, so one k32 MXFP8 scale block is
+// two of these, and the UE8M0 scales ride along in the decoded bf16 operands (a power-of-two multiply is exact).
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
@@ -356,7 +369,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                     for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
                 }
             };
-#else
+#elif BASALT_CUDA_CC >= 89
             unsigned sfa_lo[4], sfa_hi[4];
 #pragma unroll
             for (int mt = 0; mt < 4; ++mt) {
@@ -405,6 +418,79 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
                         acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
                         acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
+                    }
+                }
+            };
+#else
+            // sm_86: no FP8 tensor cores.  The E4M3 codes decode exactly to bf16 (e4m3x2_bf16x2, narrow_bf16.cuh)
+            // and the product runs on the bf16 tensor cores the window path uses; the mma is m16n8k16, so each k32
+            // MXFP8 scale block is two of these sharing the block's UE8M0 scale, applied to the fp32 accumulator
+            // exactly as the Ada path does.  Fragment layouts are the validated m16n8k16 ones (g = lane >> 2,
+            // c = lane & 3): A (activations, 16 tokens x 16 K) a0={A[g][2c],A[g][2c+1]}, a1={A[g+8][2c],..},
+            // a2={A[g][2c+8],..}, a3={A[g+8][2c+8],..}; B (weight rows, 8 x 16 K) b0={B[2c][g],B[2c+1][g]},
+            // b1={B[2c+8][g],..}.  The activation codes are read from the swizzled stage two bytes at a time (the
+            // swizzle leaves two consecutive even-K bytes adjacent); the weight codes are contiguous past the
+            // block's four scale bytes.
+            unsigned sfa_lo[4], sfa_hi[4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) {
+                sfa_lo[mt] = asc[warp_m * 64 + mt * 16 + group];
+                sfa_hi[mt] = asc[warp_m * 64 + mt * 16 + group + 8];
+            }
+            unsigned sfb0[4], sfb1[4];
+            const uint8_t* bp[4];
+            const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
+                const uint8_t* p = bs + sr * kBRowStride + pad;
+                bp[r] = p + 4;
+                const unsigned sfb_raw = *reinterpret_cast<const uint32_t*>(p);
+                sfb0[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig) * 4);
+                sfb1[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig + 1) * 4);
+            }
+
+            auto step = [&]<int KS>() {
+                float fa0[4], fa1[4];
+#pragma unroll
+                for (int mt = 0; mt < 4; ++mt) {
+                    fa0[mt] = ue8m0_f((sfa_lo[mt] >> (KS * 8)) & 0xFFu);
+                    fa1[mt] = ue8m0_f((sfa_hi[mt] >> (KS * 8)) & 0xFFu);
+                }
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {   // the k32 block's two k16 halves
+                    const int k0 = KS * 32 + kh * 16;
+                    unsigned af[4][4];
+#pragma unroll
+                    for (int mt = 0; mt < 4; ++mt) {
+                        const int tb = warp_m * 64 + mt * 16;
+                        af[mt][0] = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(as + swa(tb + group, k0 + 2 * tig)));
+                        af[mt][1] = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(as + swa(tb + group + 8, k0 + 2 * tig)));
+                        af[mt][2] = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(as + swa(tb + group, k0 + 2 * tig + 8)));
+                        af[mt][3] = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(as + swa(tb + group + 8, k0 + 2 * tig + 8)));
+                    }
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const unsigned b0 = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(bp[r] + k0 + 2 * tig));
+                        const unsigned b1 = basalt::kernels::e4m3x2_bf16x2(
+                            *reinterpret_cast<const uint16_t*>(bp[r] + k0 + 2 * tig + 8));
+                        const float fb0 = ue8m0_f((sfb0[r] >> (KS * 8)) & 0xFFu);
+                        const float fb1 = ue8m0_f((sfb1[r] >> (KS * 8)) & 0xFFu);
+#pragma unroll
+                        for (int mt = 0; mt < 4; ++mt) {
+                            float d[4] = {};
+                            mma_bf16(d, af[mt], b0, b1);
+                            acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
+                            acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
+                            acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
+                            acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
+                        }
                     }
                 }
             };
@@ -674,6 +760,6 @@ void swiglu_clamped_quantize(const float*, const float*, int64_t, int64_t, float
     basalt::log::error("basalt", "prefill mxfp8 requires sm_89 or higher");
     std::exit(1);
 }
-#endif  // BASALT_CUDA_CC >= 89
+#endif  // BASALT_CUDA_CC >= 86
 
 }  // namespace basalt::prefill::mxfp8
