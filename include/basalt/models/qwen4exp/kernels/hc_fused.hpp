@@ -111,6 +111,12 @@ bool hc8_lookup(const void* w, const int8_t** q, const uint16_t** s, size_t* byt
 size_t hc8_bytes();
 /// The bf16 matrices are dropped from VRAM: the 8-bit copies are all there is.
 bool hc8_only();
+/// Decode the E4M3 rows of an hc matrix into its BF16 form: out[r][c] = bf16(e4m3(codes[r][c]) * scales[r]), the
+/// codes exact in BF16 and the row-scale product rounded once.  `codes` [rows][cols], `scales` BF16 [rows],
+/// `out` BF16 [rows][cols], all on the current device.  The load-time BF16 form for builds without FP8 tensor
+/// cores (hc_fp8_place), where a pack's E4M3 rows are the hc matrices' only form.
+void hc8_e4m3_to_bf16(const uint8_t* codes, const uint16_t* scales, uint16_t* out, int64_t rows, int64_t cols,
+                      void* stream);
 /// Quantize the bf16 matrix staged at w (the caller frees it afterwards) and register the copy under the copy's own
 /// address, which stands for the matrix from then on: every reader resolves it with hc8_view.  nullptr: no VRAM.
 const void* hc8_adopt(const uint16_t* w, int rows, int cols);

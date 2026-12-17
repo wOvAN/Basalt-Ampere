@@ -53,8 +53,8 @@ bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
     const int64_t l = std::atoll(name.c_str() + 4);
     return l >= lb && l < le;
 }
-// queue the copy's reads into `at` and register it with hc_fp8 (keyed by its codes)
-void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
+// queue the copy's reads into `at`; with `register_copy`, register it with hc_fp8 (keyed by its codes)
+void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, bool register_copy) {
     int dev = 0;
     cudaGetDevice(&dev);
     LoadItem it;
@@ -68,7 +68,8 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads) {
     it.bytes = (uint64_t) c.rows * 2;
     it.dev = at + fp8_codes_room(c);
     reads.add(it);
-    basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
+    if (register_copy)
+        basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
 }
 }  // namespace
 
@@ -81,6 +82,7 @@ uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
 
 bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
+#if BASALT_CUDA_CC >= 89
     if (at == nullptr && bytes > 0 && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
         cudaGetLastError();
         err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
@@ -91,7 +93,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
         uint8_t* codes = nullptr;
         if (fp8_held(name, lb, le)) {
             codes = at;
-            fp8_read_into(c, codes, reads);
+            fp8_read_into(c, codes, reads, true);
             at += fp8_room(c);
         }
         if (!wt.add_fp8(name, c.cols, c.rows, codes, codes ? codes + fp8_codes_room(c) : nullptr)) {
@@ -100,6 +102,88 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
         }
     }
     return true;
+#else
+    // sm_86: there are no FP8 tensor cores, and for a pack whose hc rows are E4M3 only (the hc_fp8 section) those
+    // rows are the matrices' only form - the path above would reach its first FP8 entry and refuse the pack. The
+    // reads are the same; once they have landed the codes decode exactly into a BF16 form (the row-scale product
+    // rounds once), and the table takes BF16 rows: the prefill BF16 projection takes them, and no FP8 entry is
+    // reached.  The E4M3 copies stay resident and registered as on the sm_89+ side - the decode read looks a copy
+    // up by the row's data pointer, so it is registered under the BF16 buffer - and its BF16 mix read runs them.
+    // The draft layer's copies keep their own registration (hc_fp8_draft).
+    uint8_t* scratch = at;
+    if (scratch == nullptr && bytes > 0 && cudaMalloc((void**) &scratch, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
+        return false;
+    }
+    struct Job {
+        std::string name;
+        int64_t rows, cols;
+        const uint8_t* codes;
+        const uint16_t* scales;
+        uint16_t* out;
+    };
+    std::vector<Job> jobs;
+    uint64_t bf16_bytes = 0;
+    uint8_t* walk = scratch;
+    for (const auto& [name, c] : hc_fp8_all()) {
+        if (name.rfind("mtp.", 0) == 0) continue;
+        if (!fp8_held(name, lb, le)) {
+            if (!wt.add_bf16(name, c.cols, c.rows, nullptr)) {
+                err = "hc_fp8: " + name + " is in the dense pool too";
+                return false;
+            }
+            continue;
+        }
+        fp8_read_into(c, walk, reads, false);
+        jobs.push_back(Job{name, c.rows, c.cols, walk, (const uint16_t*) (walk + fp8_codes_room(c)), nullptr});
+        walk += fp8_room(c);
+        bf16_bytes += (uint64_t) c.rows * c.cols * 2;
+    }
+    if (jobs.empty()) return true;
+    uint8_t* bf16 = nullptr;
+    if (cudaMalloc((void**) &bf16, bf16_bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "hc_fp8: no room for the BF16 hyper-connection matrices";
+        return false;
+    }
+    uint8_t* p = bf16;
+    for (Job& j : jobs) {
+        j.out = (uint16_t*) p;
+        p += (uint64_t) j.rows * j.cols * 2;
+        // the row is in the table from here: the layout check reads the table after this call and before the
+        // plan's steps run; the kernel below fills the bytes once the reads have landed.  The E4M3 copy is
+        // registered under the BF16 buffer - the row's data pointer, what the decode read looks up by.
+        if (!wt.add_bf16(j.name, j.cols, j.rows, j.out)) {
+            err = "hc_fp8: " + j.name + " is in the dense pool too";
+            return false;
+        }
+        basalt::kernels::hc_fp8_mix_register(j.out, j.codes, j.scales);
+    }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const uint64_t bf16_mib = bf16_bytes >> 20;
+    reads.after_reads([jobs, dev, bf16_mib](std::string& serr) -> bool {
+        cudaSetDevice(dev);
+        for (const Job& j : jobs) {
+            basalt::kernels::hc8_e4m3_to_bf16(j.codes, j.scales, j.out, j.rows, j.cols, nullptr);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                serr = std::string("hc_fp8: the BF16 materialisation failed: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            serr = "hc_fp8: the BF16 materialisation did not complete";
+            return false;
+        }
+        basalt::log::info("basalt hc_fp8", "BF16 hyper-connection matrices materialised from the pack's E4M3 rows, "
+                                            "%llu MiB of VRAM",
+                          (unsigned long long) bf16_mib);
+        return true;
+    });
+    return true;
+#endif
 }
 
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads) {
@@ -109,7 +193,7 @@ const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPla
         cudaGetLastError();
         return nullptr;
     }
-    fp8_read_into(*c, at, reads);
+    fp8_read_into(*c, at, reads, true);
     return at;
 }
 
@@ -140,7 +224,14 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
     uint64_t total = 0;
     if (hc_fp8_loaded()) {   // the 2048-wide shape: the FP8 copies are the matrices' only form
         for (const auto& [name, c] : hc_fp8_all())
-            if (name.rfind("mtp.", 0) != 0 && has(name)) total += fp8_room(c);
+            if (name.rfind("mtp.", 0) != 0 && has(name)) {
+                total += fp8_room(c);
+#if BASALT_CUDA_CC < 89
+                // the load-time peak: the E4M3 scratch sits beside the BF16 form it decodes into, and the scratch
+                // is freed only after the decode step
+                total += (uint64_t) c.rows * c.cols * 2;
+#endif
+            }
         return total;
     }
     if (!basalt::kernels::hc8_enabled()) return 0;

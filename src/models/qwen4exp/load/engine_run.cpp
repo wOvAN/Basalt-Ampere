@@ -148,7 +148,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return false;
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
-        o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
+        // below sm_89 hc_fp8_place decodes the pack's E4M3 rows into a BF16 form at load (there are no FP8 tensor
+        // cores), so the table holds BF16 rows and the prompt path's BF16 readers - and their scratch - serve them
+        o.hc_bf16 = (!hc_fp8 || basalt::core::kCudaCC < 89) && !holds("hc_attn_down.weight");
         // a projection a pack keeps as a BF16 matrix (ISTA's GSQ-RCO quants keep the QSA K and V there): the prompt
         // path reads it through its BF16 product, which needs the FP32 product buffer bound
         const basalt::core::Json* tensors = model_file.meta().get("tensors");

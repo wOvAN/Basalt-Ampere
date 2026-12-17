@@ -9,8 +9,10 @@
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/narrow_bf16.cuh"
 
 #include <cooperative_groups.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -658,6 +660,27 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     }
     return true;
 #endif
+}
+
+// The E4M3 rows of an hc matrix in BF16 form (hc_fp8_place's load-time form on the builds without FP8 tensor
+// cores): the codes are exact in BF16, the row-scale product rounds once.  Elementwise - a load-time one-shot.
+__global__ void hc8_e4m3_to_bf16_kernel(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scales,
+                                        uint16_t* __restrict__ out, int64_t n, int64_t cols) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const unsigned vb = e4m3_to_bf16_sw(codes[i]);
+    const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&vb));
+    const float s = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(scales + i / cols));
+    out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v * s));
+}
+
+void hc8_e4m3_to_bf16(const uint8_t* codes, const uint16_t* scales, uint16_t* out, int64_t rows, int64_t cols,
+                      void* stream) {
+    const int64_t n = rows * cols;
+    if (n <= 0) return;
+    constexpr int kThreads = 256;
+    hc8_e4m3_to_bf16_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, (cudaStream_t) stream>>>(
+        codes, scales, out, n, cols);
 }
 
 }  // namespace basalt::kernels

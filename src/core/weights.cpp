@@ -495,6 +495,19 @@ bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, con
     return true;
 }
 
+bool WeightTable::add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data) {
+    if (table_.count(name) != 0) return false;
+    WeightRef& r = table_[name];
+    r.data = data;
+    r.resident = data != nullptr;
+    r.bytes = (uint64_t) ne0 * ne1 * 2;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
+    r.kind = WeightKind::Bf16InF32;
+    return true;
+}
+
 bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
     const auto it = table_.find(name);
     if (it == table_.end() || codes == nullptr || scales == nullptr) return false;

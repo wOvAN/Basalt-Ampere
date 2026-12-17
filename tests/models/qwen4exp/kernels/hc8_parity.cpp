@@ -339,6 +339,66 @@ int main(int argc, char** argv) {
             cudaFree(dX); cudaFree(Y);
         }
     }
+    // 4. hc8_e4m3_to_bf16 - the BF16 form hc_fp8_place materialises from a pack's E4M3 rows on the builds without
+    // FP8 tensor cores: every code byte bitwise against an exact reference, bf16_rn(e4m3(code) * scale), for random
+    // BF16 row scales.  The product of an E4M3 value (4 significand bits) and a BF16 one (8) is exact in fp32, so
+    // both sides round once and must agree bitwise.  E4M3FN's two NaN bytes must come out as bf16 NaN (the
+    // converter never writes one, but a reader that passed it silently would be the wrong kind of quiet).
+    {
+        auto e4m3_ref = [](unsigned b) -> double {
+            const int e = (b >> 3) & 0xF, m = b & 7;
+            const double v = e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+            return (b & 0x80) ? -v : v;
+        };
+        auto bf16f = [](uint16_t h) -> float {
+            const uint32_t u = (uint32_t) h << 16;
+            float f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        const int rows = 97, cols = 311;   // an awkward shape: the indexing, not a tile's
+        std::vector<uint8_t> codes((size_t) rows * cols);
+        std::vector<uint16_t> scales(rows);
+        for (auto& c : codes) c = (uint8_t) (rng() & 0xFFu);
+        for (auto& s : scales) s = bf16(0.05f * nd(rng));
+        uint8_t* dc = nullptr;
+        uint16_t* ds = nullptr;
+        uint16_t* dout = nullptr;
+        cudaMalloc((void**) &dc, codes.size());
+        cudaMalloc((void**) &ds, scales.size() * 2);
+        cudaMalloc((void**) &dout, codes.size() * 2);
+        cudaMemcpy(dc, codes.data(), codes.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice);
+        K::hc8_e4m3_to_bf16(dc, ds, dout, rows, cols, nullptr);
+        std::vector<uint16_t> out(codes.size());
+        cudaMemcpy(out.data(), dout, codes.size() * 2, cudaMemcpyDeviceToHost);
+        int mism = 0, nan_ok = 0;
+        for (size_t i = 0; i < codes.size(); ++i) {
+            const unsigned b = codes[i];
+            if ((b & 0x7F) == 0x7F) {
+                // E4M3FN's NaN: the kernel passes a NaN through the scale product and the conversion, which
+                // re-canonicalises it - any bf16 NaN is the answer (the converter never writes these codes)
+                const bool is_nan = (out[i] & 0x7F80u) == 0x7F80u && (out[i] & 0x007Fu) != 0u;
+                if (!is_nan && ++mism < 3)
+                    std::printf("  NaN code %02x row %d col %d: got %04x, not a bf16 NaN\n", b, (int) (i / cols),
+                                (int) (i % cols), out[i]);
+                ++nan_ok;
+                continue;
+            }
+            const uint16_t want = bf16(e4m3_ref(b) * bf16f(scales[i / cols]));
+            if (out[i] != want) {
+                if (++mism < 3)
+                    std::printf("  mismatch: code %02x scale %04x row %d col %d: got %04x want %04x\n", b,
+                                scales[i / cols], (int) (i / cols), (int) (i % cols), out[i], want);
+            }
+        }
+        expect(mism == 0, "hc8_e4m3_to_bf16 vs the exact reference");
+        std::printf("hc8_e4m3_to_bf16: %d/%d codes bitwise the reference, %d NaN bytes as bf16 NaN\n",
+                    (int) codes.size() - mism - nan_ok, (int) codes.size() - nan_ok, nan_ok);
+        cudaFree(dc);
+        cudaFree(ds);
+        cudaFree(dout);
+    }
     std::printf("%s\n", g_fail ? "hc8_parity: FAILED" : "hc8_parity: ok");
     return g_fail ? 1 : 0;
 }
