@@ -848,6 +848,11 @@ add_executable(cvec_parity tests/models/qwen4exp/kernels/cvec_parity.cpp)
 target_include_directories(cvec_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(cvec_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME cvec_parity COMMAND cvec_parity)
+# the looped adapter's kernels against the CPU, and its layer schedule
+add_executable(loop_ops_parity tests/models/qwen4exp/kernels/loop_ops_parity.cpp)
+target_include_directories(loop_ops_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(loop_ops_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME loop_ops_parity COMMAND loop_ops_parity)
 
 # The per-hit and grouped expert kernels vs the reference ones, bitwise (GPU, synthetic, no model).
 # `--bench` adds timings on engine-like shapes.
