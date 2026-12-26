@@ -80,7 +80,8 @@ uint64_t hc_fp8_bytes(int64_t lb, int64_t le) {
     return total;
 }
 
-bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err) {
+bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err,
+                  [[maybe_unused]] const uint8_t* image, [[maybe_unused]] std::vector<std::function<bool(std::string&)>>* after) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
 #if BASALT_CUDA_CC >= 89
     if (at == nullptr && bytes > 0 && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
@@ -163,10 +164,12 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
     int dev = 0;
     cudaGetDevice(&dev);
     const uint64_t bf16_mib = bf16_bytes >> 20;
-    reads.after_reads([jobs, dev, bf16_mib](std::string& serr) -> bool {
-        cudaSetDevice(dev);
+    // a stage's codes are at their device address during a prompt only: they are read from the image, over the link
+    const auto from = [image, scratch](const void* p) { return image != nullptr ? image + ((const uint8_t*) p - scratch) : (const uint8_t*) p; };
+    auto decode = [jobs, dev, bf16_mib, from](std::string& serr) -> bool {
+        const OnDevice on(dev);
         for (const Job& j : jobs) {
-            basalt::kernels::hc8_e4m3_to_bf16(j.codes, j.scales, j.out, j.rows, j.cols, nullptr);
+            basalt::kernels::hc8_e4m3_to_bf16(from(j.codes), (const uint16_t*) from(j.scales), j.out, j.rows, j.cols, nullptr);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
                 serr = std::string("hc_fp8: the BF16 materialisation failed: ") + cudaGetErrorString(e);
@@ -181,7 +184,9 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
                                             "%llu MiB of VRAM",
                           (unsigned long long) bf16_mib);
         return true;
-    });
+    };
+    if (after != nullptr) after->push_back(std::move(decode));
+    else reads.after_reads(std::move(decode));
     return true;
 #endif
 }

@@ -408,6 +408,23 @@ int main(int argc, char** argv) {
         expect(mism == 0, "hc8_e4m3_to_bf16 vs the exact reference");
         std::printf("hc8_e4m3_to_bf16: %d/%d codes bitwise the reference, %d NaN bytes as bf16 NaN\n",
                     (int) codes.size() - mism - nan_ok, (int) codes.size() - nan_ok, nan_ok);
+        // a prompt stage's codes are read from its image in page-locked memory
+        uint8_t* hc = nullptr;
+        uint16_t* hs = nullptr;
+        std::vector<uint16_t> from_host(codes.size());
+        const bool pinned = cudaHostAlloc((void**) &hc, codes.size(), cudaHostAllocPortable) == cudaSuccess &&
+                            cudaHostAlloc((void**) &hs, scales.size() * 2, cudaHostAllocPortable) == cudaSuccess;
+        expect(pinned, "page-locked codes and scales");
+        if (pinned) {
+            std::memcpy(hc, codes.data(), codes.size());
+            std::memcpy(hs, scales.data(), scales.size() * 2);
+            cudaMemset(dout, 0, codes.size() * 2);
+            K::hc8_e4m3_to_bf16(hc, hs, dout, rows, cols, nullptr);
+            const bool copied = cudaMemcpy(from_host.data(), dout, codes.size() * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+            expect(copied && from_host == out, "hc8_e4m3_to_bf16 from page-locked memory");
+        }
+        cudaFreeHost(hc);
+        cudaFreeHost(hs);
         cudaFree(dc);
         cudaFree(ds);
         cudaFree(dout);

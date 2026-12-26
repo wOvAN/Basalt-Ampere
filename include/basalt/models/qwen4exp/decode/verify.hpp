@@ -936,8 +936,11 @@ const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows
 uint64_t hc_fp8_bytes(int64_t lb, int64_t le);
 /// Adds every such matrix to `wt` as an FP8 row (WeightTable::add_fp8), the layers [lb, le)'s and the head's on the
 /// current device at `at` (null: an allocation of its own) and registered with hc_fp8; the others not resident.  The
-/// bytes are read from the file in `reads`' pass.
-bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err);
+/// bytes are read from the file in `reads`' pass.  For a prompt stage, whose reads go to host memory (LoadPlan::to_host),
+/// `image` is the page-locked address `at` stands for and `after` takes the step that needs the whole start's bytes
+/// landed, which the plan's own steps do not wait for (append_reusing's copies).
+bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan& reads, std::string& err,
+                  const uint8_t* image = nullptr, std::vector<std::function<bool(std::string&)>>* after = nullptr);
 /// The draft layer's copy of `name` ("mtp." + its mtp/dense name) on the current device, registered with hc_fp8: its
 /// codes (the key its reads pass as the matrix), or nullptr (no such copy, or no VRAM).
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads);
