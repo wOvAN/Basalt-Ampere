@@ -1,0 +1,38 @@
+{
+  "submitter": "DonGlover",
+  "date": "2026-12-25",
+  "commit": "3c7a824a83",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX A5000 Laptop GPU",
+      "vram_gib": 16,
+      "power_w": 115,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.5,
+      "sm_mhz": 1815,
+      "mem_mhz": 7001
+    }
+  ],
+  "ram_gib": 127,
+  "cpu": "Intel Xeon W-11855M, 6 cores",
+  "ram_gbps": 39.6,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4382.5,
+  "prefill_64k_tps": 4825.0,
+  "decode_tps": 222.5,
+  "decode_conv_tps": 147.0,
+  "decode_struct_tps": 279.2,
+  "decode_prose_tps": 129.2,
+  "accept_conv_pct": 67.3,
+  "accept_struct_pct": 94.7,
+  "accept_prose_pct": 61.6,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
