@@ -1,0 +1,48 @@
+{
+  "submitter": "juanhsanchezjr",
+  "date": "2026-12-26",
+  "commit": "3c7a824a83",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1980,
+      "mem_mhz": 9501
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1995,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD Ryzen Threadripper PRO 3955WX, 16 cores",
+  "ram_gbps": 70.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2449.5,
+  "prefill_64k_tps": 3662.2,
+  "decode_tps": 338.3,
+  "decode_conv_tps": 168.7,
+  "decode_struct_tps": 510.2,
+  "decode_prose_tps": 162.3,
+  "accept_conv_pct": 47.0,
+  "accept_struct_pct": 97.4,
+  "accept_prose_pct": 48.0,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 10.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8",
+  "notes": "2x RTX 3090 sm_86 peer, 225 W each; nvdriver 595.91.07 (srcversion 57CC139070CDEB10D8E8BA4), gpu_unlock loaded; Mistral 5 Nano UD-Q8_K_XL GGUF (MXFP4 experts), MTP drafter"
+}
