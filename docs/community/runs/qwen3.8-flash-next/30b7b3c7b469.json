@@ -1,0 +1,48 @@
+{
+  "submitter": "juanhsanchezjr",
+  "date": "2026-12-25",
+  "commit": "3c7a824a83",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1830,
+      "mem_mhz": 9501
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1920,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD Ryzen Threadripper PRO 3955WX, 16 cores",
+  "ram_gbps": 70.9,
+  "os": "Linux",
+  "quant": "Unknown",
+  "kv": "int8",
+  "prefill_16k_tps": 2711.5,
+  "prefill_64k_tps": 3345.7,
+  "decode_tps": 167.5,
+  "decode_conv_tps": 122.3,
+  "decode_struct_tps": 194.6,
+  "decode_prose_tps": 107.3,
+  "accept_conv_pct": 69.7,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 63.7,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.0,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "2x RTX 3090 sm_86 peer, 225 W each; nvdriver 595.91.07 (srcversion 57CC139070CDEB10D8E8BA4), gpu_unlock loaded; GSQ-RCO abliterated IQ3_S GGUF; MTP drafter (BF16 mtp.*)"
+}
