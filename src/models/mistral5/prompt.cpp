@@ -333,6 +333,7 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    if (aged_ && !end(st, err)) return false;   // the open tables may point at slots that hold other experts by now
     const bool routed = routed_from_ > 0 && rows <= kRoutedOnlyRows;   // copies only the experts its rows route to
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     // a fresh read, or one too long for the routed-only read before it, tries the widest buffers and its staging again
@@ -681,7 +682,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     // what routed-only reads copied in and what the CPU computed, for the first reads and every hundredth
     cpu_wait();
     if (routed_only_ && (ro_reads_ <= 5 || ro_reads_ % 100 == 0))
