@@ -4,6 +4,7 @@
 // the RAM experts' copies are split between the two cards' links.
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -79,7 +80,19 @@ bool PromptPath::open_peer_run() {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, NL = g.n_moe, k = g.n_used, LT = g.n_latent, B = PeerRun::kBlock;
     const int64_t P = (int64_t) B * k;
-    pr_.dev = tier->peers()[0]->device();
+    const int dev = tier->peers()[0]->device();
+    // the products below are compiled for this build's own architecture only (PEER_ADA and PEER_AMPERE widen the decode
+    // kernels), which a later minor version of the same major runs too: an older card's experts are copied in
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        major != core::kCudaCCMajor || minor < core::kCudaCCMinor) {
+        cudaGetLastError();
+        basalt::log::info("basalt mistral5", "prompt: the second card (sm_%d%d) does not run this build's prompt kernels; its experts "
+                          "are copied in", major, minor);
+        return true;
+    }
+    pr_.dev = dev;
     bool ok = true;
     size_t pfree = 0;
     {
