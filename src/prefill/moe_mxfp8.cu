@@ -47,7 +47,9 @@ constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
 constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
 static_assert(kBT == kBlockTokens, "non-W4 block tokens must match the header's kBlockTokens");
+#if BASALT_CUDA_CC >= 89
 static_assert(kBT4 == kBlockTokensW4, "W4 block tokens must match the header's kBlockTokensW4");
+#endif
 constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
@@ -1001,9 +1003,9 @@ __global__ __launch_bounds__(kThreads, 2) void gemm_kernel86(const GemmArgs a) {
     const int j = lo;
     const int tp = y - a.blk_off[lo];
     const int cnt = a.bounds[j + 1] - a.bounds[j];
-    // The W4 plan uses upstream's 96-row blocks.  Split each one into a
-    // 64-row CTA and a 32-row tail CTA; the non-W4 128-row plan splits evenly.
-    const int first = tp * (W4 ? kBT4 : kBT) + th * kT86;
+    // Both plans have 128-row blocks, two launches of 64 rows each: every row runs once (dst_weights adds it up).
+    static_assert(kBT == 2 * kT86 && kBlockTokensW4 == 2 * kT86);
+    const int first = tp * kBT + th * kT86;
     if (first >= cnt) return;
     const int rem = min(kT86, cnt - first);
     const int src_base = a.bounds[j] + first;
@@ -1226,7 +1228,7 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
 }
 
 void plan_blocks_w4(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
-    plan_blocks_for(bounds, n, blk_off, stream, "plan_blocks_w4", kBT4);
+    plan_blocks_for(bounds, n, blk_off, stream, "plan_blocks_w4", kBlockTokensW4);
 }
 
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {

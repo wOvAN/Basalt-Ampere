@@ -94,7 +94,7 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
 }
 
 // The MXFP4-weight product: experts of [256 x C] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
-// warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
+// warp_m=1 LiveMT=1 path, 96/97 the block boundary from sm_89 on, 191 and 271 past the first block of 96 or 128) gathered
 // from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
 // alone the same bits. The non-GATHER instantiation (ids = null, the down product's) runs the same pairs too.
 int mxfp4_section(int C) {
@@ -804,7 +804,7 @@ int main(int argc, char** argv) {
         for (float& v : hx) v = nd2(rng2);
         for (float& v : hrw) v = 0.05f + 0.3f * std::abs(nd2(rng2));
         std::vector<int32_t> hb(n + 1, 0), htok(pairs), hdst(pairs);
-        for (int j = 0; j < n; ++j) hb[j + 1] = hb[j] + pairs / n;
+        for (int j = 0; j < n; ++j) hb[j + 1] = j == n - 1 ? pairs : 200 + j * 29;   // the first expert's rows fill more than one block
         for (int i = 0; i < pairs; ++i) { htok[i] = i % tokens; hdst[i] = (i * 13 + 5) % pairs; }
         uint8_t *dw, *dw_cm; float *dx, *drw, *dref, *dsum; void* da; int32_t *db, *dtok, *ddst, *dblk;
         ck(cudaMalloc(&dw, hw.size()), "malloc"); ck(cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice), "cp");
