@@ -1,0 +1,48 @@
+{
+  "submitter": "juanhsanchezjr",
+  "date": "2026-12-25",
+  "commit": "3c7a824a83",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1980,
+      "mem_mhz": 9501
+    },
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 225,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.3,
+      "sm_mhz": 1995,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 504,
+  "cpu": "AMD Ryzen Threadripper PRO 3955WX, 16 cores",
+  "ram_gbps": 71.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 1684.3,
+  "prefill_64k_tps": 2019.7,
+  "decode_tps": 58.6,
+  "decode_conv_tps": 38.3,
+  "decode_struct_tps": 71.5,
+  "decode_prose_tps": 37.2,
+  "accept_conv_pct": 78.4,
+  "accept_struct_pct": 98.8,
+  "accept_prose_pct": 69.2,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 5.3,
+  "draft_len_prose": 0.9,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8",
+  "notes": "2x RTX 3090 sm_86 peer, 225 W each; nvdriver 595.91.07 (srcversion 57CC139070CDEB10D8E8BA4), gpu_unlock loaded; Heabsy MXFP4-T4 pack"
+}
