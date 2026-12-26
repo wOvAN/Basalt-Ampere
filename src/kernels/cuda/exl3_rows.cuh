@@ -51,6 +51,14 @@ __device__ __forceinline__ void rows_issue_half_ca4(uint32_t (*dst)[32], const u
     rows_cp_async_commit();
 }
 
+// Whether the PAIR1 rows kernels stage their tiles in shared memory a half block ahead (cp.async). The first half is
+// loaded while the previous kernel of the chain still runs, which needs programmatic dependent launch (sm_90 and later).
+// Below that each lane reads its own words from global memory.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+constexpr bool kRowsStaged = false;
+#else
+constexpr bool kRowsStaged = true;
+#endif
 struct RowsArgs {
     const unsigned long long* grp_ptr;
     const int32_t* grp_start;
@@ -125,7 +133,7 @@ __device__ __forceinline__ void band_rows(const uint32_t* __restrict__ tiles, in
     const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
     const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
     float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
-    if constexpr (N > 0) {
+    if constexpr (N > 0 && kRowsStaged) {
         float* p_rl = &part[0][0];
         if (b0 < b1) {
             if constexpr (!NARROW) {
@@ -282,7 +290,9 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if constexpr (N > 0) {
+    if constexpr (N > 0 && !kRowsStaged) {
+        (void) lane; (void) b0; (void) b1;
+    } else if constexpr (N > 0) {
         if ((int) by < ng && b0 < b1) {
             const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
             if (a.grp_start[g0] < a.grp_start[g0 + 1]) {
@@ -424,6 +434,50 @@ __device__ __forceinline__ void band_rows_pair_dyn(const uint32_t* __restrict__ 
     const uint2* __restrict__ xl = (const uint2*) (x.lo + xrow) + tig;
     const float* __restrict__ inv0 = x.inv + (row0 + min(ec0, nc - 1)) * (size_t) nb;
     const float* __restrict__ inv1 = x.inv + (row0 + min(ec1, nc - 1)) * (size_t) nb;
+    if constexpr (!kRowsStaged) {   // the same sums in the same order as the staged loop below
+        (void) wsmem;
+        (void) preloaded;
+        float rh[4] = {0.f, 0.f, 0.f, 0.f}, rl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+        for (int b = b0; b < b1; ++b) {
+            float dh[4] = {0.f, 0.f, 0.f, 0.f}, dl[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+            for (int half = 0; half < 2; ++half) {
+                const uint32_t* __restrict__ th = tiles + (size_t) (8 * b + 4 * half) * (size_t) n;
+                uint32_t w[4][LW::NW];
+                uint2 h[4], l[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < LW::NW; ++j) w[i][j] = __ldg(th + (size_t) i * (size_t) n + lw.idx[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    h[i] = __ldg(xh + 32 * b + 16 * half + 4 * i);
+                    if constexpr (!NARROW) l[i] = __ldg(xl + 32 * b + 16 * half + 4 * i);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    uint32_t a[4];
+                    lw.frag(w[i], mult, mask0, mask1, a);
+                    mma16816(dh, a, h[i].x, h[i].y);
+                    if constexpr (!NARROW) mma16816(dl, a, l[i].x, l[i].y);
+                }
+            }
+            const float s0 = __ldg(inv0 + b), s1 = __ldg(inv1 + b);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                rh[j] = fmaf(dh[j], j & 1 ? s1 : s0, rh[j]);
+                if constexpr (!NARROW) rl[j] = fmaf(dl[j], j & 1 ? s1 : s0, rl[j]);
+            }
+        }
+        float run[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) run[j] = rh[j] + (NARROW ? __shfl_xor_sync(0xffffffffu, rh[j], 2) : rl[j]);
+        if (NARROW && tig >= 2) return;
+        if (ec0 < nc) { part[ec0][gid] = run[0]; part[ec0][gid + 8] = run[2]; }
+        if (ec1 < nc) { part[ec1][gid] = run[1]; part[ec1][gid + 8] = run[3]; }
+        return;
+    }
     float rh[4] = {0.f, 0.f, 0.f, 0.f};
     float* p_rl = &part[0][0];
     if (b0 < b1) {
@@ -526,7 +580,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if ((int) by < a.total_groups && b0 < b1) {
+    if (kRowsStaged && (int) by < a.total_groups && b0 < b1) {
         int bk_i = 0;
         while (bk_i + 1 < a.n_buckets && (int) by >= a.buckets[bk_i].end) ++bk_i;
         const PairV8Bucket& bk0 = a.buckets[bk_i];
@@ -604,7 +658,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
     // plan arrays (n_groups, grp_start, ent_dst, ent_expert_ids, grp_ptr) and descriptors are immutable during the chain.
     bool preloaded = false;
     const int ng0 = *a.n_groups;
-    if ((int) by < ng0 && b0 < b1) {
+    if (kRowsStaged && (int) by < ng0 && b0 < b1) {
         const int e0 = a.grp_start[by];
         if (e0 < a.grp_start[by + 1]) {
             const int ex0 = a.ent_expert_ids[a.ent_dst[e0]];
