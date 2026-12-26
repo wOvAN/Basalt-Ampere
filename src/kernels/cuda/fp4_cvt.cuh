@@ -20,15 +20,14 @@ __device__ __forceinline__ void e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
         " cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1; cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(w));
 #else
-    static constexpr uint16_t kE2M1[16] = {
-        0x0000, 0x3800, 0x3c00, 0x3e00, 0x4000, 0x4200, 0x4400, 0x4600,
-        0x8000, 0xb800, 0xbc00, 0xbe00, 0xc000, 0xc200, 0xc400, 0xc600,
-    };
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t byte = (w >> (j * 8)) & 0xffu;
-        d[j] = (uint32_t) kE2M1[byte & 0xfu] | ((uint32_t) kE2M1[byte >> 4] << 16);
-    }
+    // no table in memory: an E2M1 value as f16 has a zero low byte, so a byte permute looks up the high ones (four codes a
+    // permute, three bits each) and a second one spreads them; the signs come from the codes' top bits
+    const uint32_t m0 = __byte_perm(0x3e3c3800u, 0x46444240u, w & 0x7777u), m1 = __byte_perm(0x3e3c3800u, 0x46444240u, (w >> 16) & 0x7777u);
+    const uint32_t v = w << 4;
+    d[0] = __byte_perm(m0, 0u, 0x1404u) | (__byte_perm(v, w, 0x4000u) & 0x80008000u);
+    d[1] = __byte_perm(m0, 0u, 0x3424u) | (__byte_perm(v, w, 0x5010u) & 0x80008000u);
+    d[2] = __byte_perm(m1, 0u, 0x1404u) | (__byte_perm(v, w, 0x6020u) & 0x80008000u);
+    d[3] = __byte_perm(m1, 0u, 0x3424u) | (__byte_perm(v, w, 0x7030u) & 0x80008000u);
 #endif
 }
 // the two halves of a word as two f16 pairs of E4M3 codes, exactly (read in place)
