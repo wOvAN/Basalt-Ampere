@@ -404,21 +404,16 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
     return kv
 
 
-def build(a, Job, fingerprint, die) -> None:
+def write_pack(a, Job, die, kv, items, metadata):
+    """Write the gguf and meta sections of a Muse Glimmer pack atomically.
+
+    Each item is ``(name, type_name, type_id, shape, size, stream_fn, how)`` where ``stream_fn()``
+    returns a bytes-like object or a ``model_file.Stream`` of exactly ``size`` bytes.
+    ``metadata(tensors)`` builds the complete meta dict once the tensor offsets are known.
+    Shared by the NVFP4/MXFP8 checkpoint converter and the native GGUF converter.
+    """
     import tokenizer
     out = pathlib.Path(a.out)
-    if out.exists() and not a.force:
-        die(f"{out} exists (use --force to overwrite)")
-    try:
-        ck = Checkpoint(a.checkpoint)
-        g = Geometry(ck)
-        dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
-        vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
-        plan = Plan(ck, g, dck, vck)
-        name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
-        kv = model_kv(ck, g, name, plan.dg, vck)
-    except S.ConvertError as e:
-        die(str(e))
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -429,13 +424,13 @@ def build(a, Job, fingerprint, die) -> None:
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
-            offs = w.add_parts("gguf", [plan.tensor_bytes(it) for it in plan.items], TENSOR_ALIGN)
+            offs = w.add_parts("gguf", [fn() for _, _, _, _, _, fn, _ in items], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tens = {}
-            for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
-                tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
-                               "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
+            for (name_, type_name, tid, ne, size, _, how), off in zip(items, offs):
+                tens[name_] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne],
+                               "bytes": size, "offset": off, "how": how}
+            meta = metadata(tens)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -450,6 +445,29 @@ def build(a, Job, fingerprint, die) -> None:
             partial.unlink(missing_ok=True)
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def build(a, Job, fingerprint, die) -> None:
+    out = pathlib.Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    try:
+        ck = Checkpoint(a.checkpoint)
+        g = Geometry(ck)
+        dck = Checkpoint(a.drafter, single=True) if D.present(a) else None
+        vck = Checkpoint(a.vision_from) if getattr(a, "vision_from", None) else None
+        plan = Plan(ck, g, dck, vck)
+        name = a.name or ("Muse Glimmer 1.5 30B MXFP8" if g.mx8 else "Muse Glimmer 1.5 30B NVFP4")
+        kv = model_kv(ck, g, name, plan.dg, vck)
+    except S.ConvertError as e:
+        die(str(e))
+    items = []
+    for item in plan.items:
+        name_, type_name, ne, _, how, _ = item
+        items.append((name_, type_name, TYPE_ID[type_name], ne, Plan.type_bytes(type_name, ne),
+                      lambda it=item: plan.tensor_bytes(it), how))
+    write_pack(a, Job, die, kv, items,
+               lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
 
 
 def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, mx8=False, vck=None) -> dict:
