@@ -673,6 +673,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     routed_only_ = most > 0 && routed;
     if (routed_only_) {
+        // its copies go on the session stream, so the staging's clear on copy_ has to be over
+        if (staging_ && cudaStreamSynchronize(copy_) != cudaSuccess) {
+            routed_only_ = false;
+            free_all();
+            err = "cannot clear the prompt's staging";
+            return false;
+        }
         seen_.assign((size_t) stage_n_, 0);
         ++ro_reads_;
     }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <future>
+#include <stdexcept>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -26,9 +27,10 @@ void PromptPath::routed_experts(int l, const float* lat, const int32_t* ids, int
     const int cpu_max = tier->pool() ? kCpuRows : 0;
     const int LT = g.n_latent;
     cpu_wait();
-    cudaMemcpyAsync(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st);
-    if (cpu_max > 0) cudaMemcpyAsync(lat_h_, lat, (size_t) rows * LT * 4, cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
+    if (cudaMemcpyAsync(ids_h_, ids, (size_t) n * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        (cpu_max > 0 && cudaMemcpyAsync(lat_h_, lat, (size_t) rows * LT * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) ||
+        cudaStreamSynchronize(st) != cudaSuccess)
+        throw std::runtime_error("cannot read the prompt's expert choices back");
     std::fill(seen_.begin(), seen_.end(), 0);
     const std::vector<int32_t>& offk = off_k_[(size_t) l];
     int copies = 0;
