@@ -59,7 +59,8 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
     const size_t dense = mx::act_bytes(rows, wide), latent = mx::act_bytes(rows, g.n_latent);
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
-    return share ? std::max({dense, latent, bf}) : dense + latent + bf;
+    const size_t copy = (size_t) rows * g.n_latent * sizeof(float);   // experts(): the latents as they are
+    return share ? std::max({dense, latent, bf, copy}) : dense + latent + bf;
 }
 
 int64_t gdp_row_cap(int rows) { return std::min<int64_t>(rows, kGdpRows); }
@@ -1094,6 +1095,14 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const bool mx4 = layer.gu_type == kTypeMxfp4 && layer.d_type == kTypeMxfp4;
     const bool int8 = kPreSm89 && !pr_.active;
     if (mx4 && !int8) mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    // The products' rows can cover the latents (lay_work): a loop that writes some rows before it has read them all
+    // reads a copy, in the router's input buffer (these loops quantize into buffers of their own).
+    if (!mx4 || (int8 && rows > kInt8Rows)) {
+        cudaMemcpyAsync(route_act_, lat, (size_t) rows * LT * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        lat = reinterpret_cast<const float*>(route_act_);
+    }
+    // Nor may the products write before the second card's copy of the latents has left (experts_peer).
+    if (pr_.active) cudaStreamWaitEvent(st, pr_.sent[(pr_.calls - 1) & 1], 0);
     if (routed_only_) return routed_experts(l, lat, ids, rows, out, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % stage_layers_], 0);
     if (mx4 && int8) {
