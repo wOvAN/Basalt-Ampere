@@ -178,6 +178,20 @@ void test_moe_plan_q8(cudaStream_t st) {
         for (size_t i = 0; !bad && i < exp_st.size(); ++i) bad += hst[i] != exp_st[i];
         for (size_t i = 0; !bad && i < exp_dst.size(); ++i) bad += hdst[i] != exp_dst[i] || htok[i] != exp_tok[i];
         expect(bad == 0, "moe_plan_q8 invalid-id rows=%d: bad=%d ng=%d/%zu", rows, bad, hng, exp_ptr.size());
+        // Same invalid ids through generic bk::moe_plan: with the negative-ID guard the plan must match the
+        // same CPU reference (negative ids skipped at the count access, valid ids counted as usual).
+        DBuf<unsigned long long> gp(0, pairs);
+        DBuf<int32_t> gs(0, pairs + 2), gn(0, 1), gd(0, pairs), gt(0, pairs);
+        bk::moe_plan(d_ids.p, rows, kTop, kExp, d_tab.p, gp.p, gs.p, gn.p, gd.p, gt.p, st);
+        CK(cudaStreamSynchronize(st));
+        const int gng = gn.down()[0];
+        const auto gp_h = gp.down();
+        const auto gs_h = gs.down(), gd_h = gd.down(), gt_h = gt.down();
+        int gbad = gng != (int) exp_ptr.size();
+        for (size_t i = 0; !gbad && i < exp_ptr.size(); ++i) gbad += gp_h[i] != exp_ptr[i];
+        for (size_t i = 0; !gbad && i < exp_st.size(); ++i) gbad += gs_h[i] != exp_st[i];
+        for (size_t i = 0; !gbad && i < exp_dst.size(); ++i) gbad += gd_h[i] != exp_dst[i] || gt_h[i] != exp_tok[i];
+        expect(gbad == 0, "bk::moe_plan invalid-id rows=%d: bad=%d ng=%d/%zu", rows, gbad, gng, exp_ptr.size());
     }
 }
 
