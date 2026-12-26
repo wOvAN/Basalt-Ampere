@@ -6,10 +6,10 @@ target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
-  src/models/museglimmer/kernels/stq_prompt.cu)
+  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/prompt_i8.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 ${_gpu_runtime_target})
+target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_i8 ${_gpu_runtime_target})
 add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/models/museglimmer/pack.cpp src/models/museglimmer/model.cpp
   src/models/museglimmer/native.cpp src/models/museglimmer/prompt.cpp src/models/museglimmer/session.cpp src/models/museglimmer/session_decode.cpp
   src/models/museglimmer/session_forward.cpp src/models/museglimmer/session_prompt.cpp src/models/museglimmer/session_state.cpp
@@ -17,7 +17,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm mmq prefill_fp4
+target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm mmq prefill_fp4 prefill_i8
   prefill_mxfp8 cublas_library core ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
@@ -70,6 +70,11 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME museglimmer_attn_parity COMMAND museglimmer_attn_parity)
   set_tests_properties(museglimmer_forward museglimmer_draft museglimmer_batch_draft museglimmer_kv_state
     museglimmer_attn_w4a4 museglimmer_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
+  # a prompt chunk's int8 rows and products against double references (GPU, synthetic)
+  add_executable(museglimmer_prompt_i8_parity tests/models/museglimmer/prompt_i8_parity.cu)
+  target_link_libraries(museglimmer_prompt_i8_parity PRIVATE museglimmer_kernels prefill_i8 prefill_fp4 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_prompt_i8_parity COMMAND museglimmer_prompt_i8_parity)
+  set_tests_properties(museglimmer_prompt_i8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the glue kernels and the decode attention's merge against plain references: the same bits (GPU, synthetic)
   add_executable(museglimmer_glue_parity tests/models/museglimmer/glue_parity.cu)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})

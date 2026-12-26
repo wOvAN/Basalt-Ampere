@@ -73,14 +73,17 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores. The chunk does not run the head.
+  fp16 tensor cores. The chunk does not run the head. On compute capability 8.x, which has no FP4 tensor cores, every
+  product runs W8A8 instead: each layer's matrices are written out as int8 rows (a scale a row) as the chunk reaches
+  them, and every input is rounded to int8 with a scale a token
+  ([precision](../precision/museglimmer.md#the-prompt-path)). This takes about 150 MiB more VRAM on each card.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
 
   | prompt attention projections | vs BF16 | vs the NVFP4 release in vLLM |
   | --- | --- | --- |
-  | W4A4, per-token scales (this path) | 0.0612 / 0.691 / 92.32% | 0.0430 / 0.472 / 93.60% |
+  | W4A4, per-token scales (this path from compute capability 9.0 up) | 0.0612 / 0.691 / 92.32% | 0.0430 / 0.472 / 93.60% |
   | A16 (the release's recipe) | 0.0534 / 0.618 / 92.77% | 0.0354 / 0.383 / 94.37% |
 
   Decode is A16 either way.

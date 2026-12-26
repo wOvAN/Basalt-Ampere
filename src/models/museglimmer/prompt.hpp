@@ -6,7 +6,8 @@
 // the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
 // window and a chunk, so the chunk's keys go straight to their cells. An 8-bit pack's products (Pack::mx8) are W8A8 on
 // the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a chunk's rows as one dense matrix's): every input rounded to
-// MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
+// MXFP8 per 32 values, the SwiGLU fused into the gate and up product. On compute capability 8.x an NVFP4 pack's products are
+// W8A8 on the int8 tensor cores (prompt_i8.hpp): each matrix written out as int8 rows, every input rounded to int8 per token.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -65,11 +66,14 @@ public:
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input
-    /// (an STQ layer's and an 8-bit pack's: xn_rows(), the normed fp32 rows, in place of both).
+    /// (xn_rows() in place of both where normed_input says so).
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
+    /// Layer l's attention input is xn_rows(), the normed fp32 rows (an STQ layer's, an 8-bit pack's, and every NVFP4 layer's where
+    /// its products run in int8), not a4_rows() and gs_rows().
+    bool normed_input(int l) const;
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next layer's normed input rows (normed_input) [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
@@ -103,6 +107,12 @@ private:
     void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
+    // compute capability 8.x (prompt_i8.hpp): a matrix's int8 rows and their scales, a product's int8 input, the SwiGLU's int8 rows
+    // and its two BF16 halves (in buffers of the attention and of the residual that are dead during the MLP)
+    int8_t* w8_ = nullptr;
+    float* ws_ = nullptr;
+    void *x8_ = nullptr, *h8_ = nullptr;
+    uint16_t *g16_ = nullptr, *u16_ = nullptr;
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
@@ -112,7 +122,7 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
-    float* zero_ = nullptr;                                     // the products' beta
+    float* zero_ = nullptr;                                     // the products' beta (0), then a native matrix's alpha (1)
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]

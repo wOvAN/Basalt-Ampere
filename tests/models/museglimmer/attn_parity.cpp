@@ -37,7 +37,7 @@ double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
 void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
-         mg::KvType type = mg::KvType::F16, bool decode = false) {
+         mg::KvType type = mg::KvType::F16, bool decode = false, bool staged = true) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -90,6 +90,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
     a.kv_type = type, a.kv.cs = ks, a.kv.vcs = vs;
+    // room for a quantized cache's cells as fp16, as the prompt path gives it (without it: a card of a split)
+    if (type != mg::KvType::F16 && !decode && staged) {
+        a.stage_bytes = (size_t) cap * KV * HD * 2;
+        ck(cudaMalloc(&a.stage_k, a.stage_bytes));
+        ck(cudaMalloc(&a.stage_v, a.stage_bytes));
+    }
     auto attend = [&](int n, float* dst) {
         const size_t count = (size_t) n * H * HD;
         if (!decode) {
@@ -168,7 +174,7 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
     attend(1, again.data());
     check(std::memcmp(again.data(), out.data() + at, H * HD * 4) == 0, "the same bits alone and at the end of a batch");
-    cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
+    cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv), cudaFree(a.stage_k), cudaFree(a.stage_v);
 }
 
 }  // namespace
@@ -184,6 +190,8 @@ int main() {
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
+    run("int8 without staging, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8, false, false);
+    run("int8 without staging, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8, false, false);
     run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
     run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
     run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);

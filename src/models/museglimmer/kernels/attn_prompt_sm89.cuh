@@ -1,6 +1,7 @@
-// attn_prompt below sm_90, included by attn_prompt.cu: without tensor copies or transaction barriers, every warp
-// loads a tile of keys and values into one swizzled stage, then the consumer warps run the sm_90 fragment math, so
-// results match it row for row. Cells past the chunks end read as zeros, like the tensor maps out-of-bounds fill.
+// attn_prompt below sm_90, included by attn_prompt.cu, without tensor copies or transaction barriers: a kernel that streams tiles
+// of fp16 cells in, and one that loads a tile at a time from a cache of any format, for a quantized cache with no room to be
+// written out. In the second every warp loads a tile of keys and values into one swizzled stage, then the consumer warps run
+// the sm_90 fragment math. Cells past the chunks end read as zeros, like the tensor maps out-of-bounds fill.
 
 template <int KF, int kKeys>
 struct CfgAda {
@@ -209,4 +210,173 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     const auto kernel = attn_prompt_kernel_ada<KF, kKeys>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     kernel<<<grid, C::kThreads, C::smem(), st>>>(a, rows, cells, scale_at);
+}
+
+// ---- every warp computes, and the tiles stream in by cp.async while the ones before them are computed. A quantized cache is
+// written out once as fp16 cells for the layer (stage_kv_to_fp16_kernel). A position gets the same bits whatever rows it runs with.
+constexpr int kAdaWarps = 12, kAdaKeys = 32, kAdaStages = 4;
+
+__global__ void __launch_bounds__(kAdaWarps * 32, 1) attn_prompt_stream_kernel(const PromptArgs a, int rows, int64_t cells, const uint8_t* __restrict__ kb,
+                                                                              const uint8_t* __restrict__ vb, int64_t cs, int64_t vcs) {
+    constexpr int KS = HD / 16, NT = HD / 8, NK = kAdaKeys / 8, TILE = 2 * kAdaKeys * HD * 2, NTH = kAdaWarps * 32;
+    extern __shared__ __align__(1024) uint8_t sm[];
+    const LayerShape sh = a.sh;
+    const int G = sh.n_head / sh.n_kv, Wn = sh.window;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int b = blockIdx.x, n_kv = sh.n_kv, big = b < a.big, j = big ? b / n_kv : (b - a.big) / n_kv;
+    const int h = b % n_kv, top = big ? rows : a.split, per = big ? 16 * kAdaWarps / G : a.small;
+    const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per), P = last - first + 1;
+    const bool computes = wp < (P * G + 15) / 16;
+    const int kmax = (int) a.pos0 + last, kmin = Wn > 0 ? max(0, (int) a.pos0 + first - Wn + 1) : 0;
+    const int t0 = kmin / kAdaKeys, t1 = kmax / kAdaKeys, cap = (int) a.kv.cap, kbase = kmin - kmin % cap;
+    const auto load = [&](int tile) {
+        if (tile <= t1) {
+            int c0 = tile * kAdaKeys - kbase;
+            c0 = c0 >= cap ? c0 - cap : c0;
+            uint8_t* const st = sm + ((tile - t0) % kAdaStages) * TILE;
+            __half* const dst = reinterpret_cast<__half*>(st);
+#pragma unroll 1
+            for (int x = tid; x < 2 * kAdaKeys * (HD / 8); x += NTH) {
+                const int row = x / (HD / 8), c = x % (HD / 8), part = row >= kAdaKeys, rr = row - part * kAdaKeys;
+                const int64_t cell = (int64_t) c0 + rr;
+                const uint8_t* const src = (part ? vb + min(cell, cells - 1) * vcs : kb + min(cell, cells - 1) * cs) + (int64_t) h * HD * 2 + 16 * c;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su32(dst + part * kAdaKeys * HD + sw<kAdaKeys>(rr, 8 * c))), "l"(src),
+                             "r"(cell < cells ? 16 : 0) : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    int rlo[2] = {0, 0}, rhi[2] = {0, 0}, rrow[2] = {0, 0}, rhead[2] = {0, 0};
+    bool rok[2] = {false, false};
+    unsigned qf[KS][4] = {};
+    float o[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < kAdaStages - 1; ++i) load(t0 + i);
+    if (computes) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int rr = wp * 16 + g + 8 * e;
+            rok[e] = rr < P * G;
+            rrow[e] = rok[e] ? first + rr % P : last;
+            rhead[e] = h * G + (rok[e] ? rr / P : 0);
+            rhi[e] = (int) a.pos0 + rrow[e];
+            rlo[e] = Wn > 0 ? rhi[e] - Wn + 1 : 0;
+        }
+#pragma unroll
+        for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
+                const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+                qf[ks][r] = h2(v.x, v.y);
+            }
+    }
+    for (int tile = t0; tile <= t1; ++tile) {
+        asm volatile("cp.async.wait_group %0;" ::"n"(kAdaStages - 2) : "memory");
+        __syncthreads();   // the tile is in, and every warp is done with the one whose place the next copy takes
+        load(tile + kAdaStages - 1);
+        if (!computes) continue;
+        const __half* const Kt = reinterpret_cast<const __half*>(sm + ((tile - t0) % kAdaStages) * TILE);
+        const __half* const Vt = Kt + kAdaKeys * HD;
+        float p[2][NK][2];
+        {
+            float s[NK][4] = {};
+#pragma unroll
+            for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2)
+#pragma unroll
+                for (int ks = 0; ks < KS; ++ks) {
+                    unsigned b0, b1, b2, b3;
+                    ldsm4(b0, b1, b2, b3, Kt + sw<kAdaKeys>(kb2 * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                    mma(s[2 * kb2], qf[ks], b0, b1);
+                    mma(s[2 * kb2 + 1], qf[ks], b2, b3);
+                }
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                float v[NK][2], mx = -INFINITY;
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int key = tile * kAdaKeys + nt * 8 + 2 * t + c;
+                        v[nt][c] = key >= rlo[e] && key <= rhi[e] ? s[nt][2 * e + c] * kLog2e : -INFINITY;
+                        mx = fmaxf(mx, v[nt][c]);
+                    }
+                mx = qmax(mx);
+                const float mn = fmaxf(m[e], mx), corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
+                float sum = 0.f;
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        p[e][nt][c] = v[nt][c] == -INFINITY ? 0.f : ex2(v[nt][c] - mn);
+                        sum += p[e][nt][c];
+                    }
+                l[e] = l[e] * corr + sum;
+                m[e] = mn;
+#pragma unroll
+                for (int dt = 0; dt < NT; ++dt) {
+                    o[dt][2 * e] *= corr;
+                    o[dt][2 * e + 1] *= corr;
+                }
+            }
+        }
+        unsigned pa[kAdaKeys / 16][4];
+#pragma unroll
+        for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2) {
+            pa[kb2][0] = h2(p[0][2 * kb2][0], p[0][2 * kb2][1]), pa[kb2][1] = h2(p[1][2 * kb2][0], p[1][2 * kb2][1]);
+            pa[kb2][2] = h2(p[0][2 * kb2 + 1][0], p[0][2 * kb2 + 1][1]), pa[kb2][3] = h2(p[1][2 * kb2 + 1][0], p[1][2 * kb2 + 1][1]);
+        }
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+#pragma unroll
+            for (int kb2 = 0; kb2 < kAdaKeys / 16; ++kb2) {
+                unsigned b0, b1, b2, b3;
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kAdaKeys>(kb2 * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                mma(o[dt], pa[kb2], b0, b1);
+                mma(o[dt + 1], pa[kb2], b2, b3);
+            }
+        }
+    }
+    if (!computes) return;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+        const float L = qsum(l[e]);
+        if (!rok[e]) continue;
+        const float inv = 1.f / L;
+        float* const out = a.out + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + 2 * t;
+        const float* const gt = a.gate + (size_t) rrow[e] * a.ld_gate + (size_t) rhead[e] * HD + 2 * t;
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) {
+            const float2 gv = *reinterpret_cast<const float2*>(gt + dt * 8);
+            *reinterpret_cast<float2*>(out + dt * 8) = make_float2(o[dt][2 * e] * inv * (1.0f / (1.0f + expf(-gv.x))),
+                                                                   o[dt][2 * e + 1] * inv * (1.0f / (1.0f + expf(-gv.y))));
+        }
+    }
+}
+
+// The streaming kernel, a quantized cache's cells written out into `ks`, `vs` (`bytes` each) first. False when they do not fit there.
+template <int KF>
+bool launch_ada_stream(PromptArgs a, int rows, int G, void* ks, void* vs, size_t bytes, cudaStream_t st) {
+    SegKv& kv = a.kv;
+    const int64_t cb = kv_cell_bytes((KvType) KF, a.sh.n_kv, HD), wide = (int64_t) a.sh.n_kv * HD * 2;
+    if (kv.cs == 0) kv.cs = cb;
+    if (kv.vcs == 0) kv.vcs = cb;
+    if (a.sh.window > 0 && kv.cap % kAdaKeys != 0) return false;
+    const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
+    const uint8_t *kb = static_cast<const uint8_t*>(kv.k), *vb = static_cast<const uint8_t*>(kv.v);
+    int64_t cs = kv.cs, vcs = kv.vcs;
+    if constexpr (KF != (int) KvType::F16) {
+        if (ks == nullptr || vs == nullptr || (size_t) (cells * wide) > bytes) return false;
+        const dim3 sgrid((unsigned) ((cells * a.sh.n_kv * (HD / 8) + 255) / 256), 2);
+        stage_kv_to_fp16_kernel<KF><<<sgrid, 256, 0, st>>>(kb, cs, vb, vcs, static_cast<__half*>(ks), static_cast<__half*>(vs), (int) cells, a.sh.n_kv);
+        kb = static_cast<const uint8_t*>(ks), vb = static_cast<const uint8_t*>(vs), cs = vcs = wide;
+    }
+    const dim3 grid((unsigned) shape(a, rows, G, kAdaWarps));
+    constexpr int smem = kAdaStages * 2 * kAdaKeys * HD * 2;
+    cudaFuncSetAttribute(attn_prompt_stream_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    attn_prompt_stream_kernel<<<grid, kAdaWarps * 32, smem, st>>>(a, rows, cells, kb, vb, cs, vcs);
+    return true;
 }
