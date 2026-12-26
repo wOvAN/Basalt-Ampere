@@ -26,6 +26,10 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_prompt_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_prompt_iq_test COMMAND mistral5_prompt_iq_test)
 
+  add_executable(mistral5_peer_run_format_test src/models/mistral5/peer_run_format_test.cpp)
+  target_include_directories(mistral5_peer_run_format_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_peer_run_format_test COMMAND mistral5_peer_run_format_test)
+
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

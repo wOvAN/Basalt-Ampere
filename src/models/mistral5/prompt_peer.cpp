@@ -12,6 +12,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "models/mistral5/peer_run_format.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <algorithm>
@@ -68,6 +69,13 @@ bool PromptPath::open_peer_run() {
     core::ExpertTier* tier = m_.tier();
     if (!tier || tier->peers().size() != 1 || tier->peer_homes() <= 0) return true;
     if (!direct_.empty() && direct_[0]) return true;   // card to card: its copies cost the main card's link no host leg
+    // experts_peer -> expert_products reads every MoE layer's blobs as MXFP4 (and the native selective_ path needs no
+    // peer), so a native/IQ or mixed pack must not enable the run: its experts are copied in to the main card instead.
+    if (!host_peer_run_supported(m_.pack().experts, (size_t) m_.geo().n_moe)) {
+        basalt::log::warn("basalt mistral5", "prompt: the second card's host path is MXFP4-only and this pack has a "
+                  "non-MXFP4 MoE layer, so its experts are copied in instead");
+        return true;
+    }
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, NL = g.n_moe, k = g.n_used, LT = g.n_latent, B = PeerRun::kBlock;
     const int64_t P = (int64_t) B * k;
