@@ -300,7 +300,7 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 #else
 template<class C>
 void nv_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
     launch_tile(xt::gate_up_kernel<xt::kNvfp4, kHidden, C, true>, xt::gate_up_kernel<xt::kNvfp4, kHidden, C, false>,
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
@@ -359,10 +359,10 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
 
 #if BASALT_CUDA_CC < 90
 namespace {
-template<class C>
+template<int K, class C>
 void nv_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile(xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish, true>, xt::down_kernel<xt::kNvfp4, kFf, C, NoFinish, false>,
+    launch_tile(xt::down_kernel<xt::kNvfp4, K, C, NoFinish, true>, xt::down_kernel<xt::kNvfp4, K, C, NoFinish, false>,
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 }  // namespace
@@ -401,10 +401,17 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
     }
 #else
-    if (p.pairs < kMxNarrow) nv_down_one<NvNarrow<kFf>>(e, p, h, y, s);
-    else if (p.pairs < kMxMid) nv_down_one<NvSmall<kFf>>(e, p, h, y, s);
-    else if (p.pairs < kMxWide) nv_down_one<NvMid<kFf>>(e, p, h, y, s);
-    else nv_down_one<NvWide<kFf>>(e, p, h, y, s);
+    if (e.ff == 256) {
+        if (p.pairs < kMxNarrow) nv_down_one<256, NvNarrow<256>>(e, p, h, y, s);
+        else if (p.pairs < kMxMid) nv_down_one<256, NvSmall<256>>(e, p, h, y, s);
+        else if (p.pairs < kMxWide) nv_down_one<256, NvMid<256>>(e, p, h, y, s);
+        else nv_down_one<256, NvWide<256>>(e, p, h, y, s);
+    } else {
+        if (p.pairs < kMxNarrow) nv_down_one<kFf, NvNarrow<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxMid) nv_down_one<kFf, NvSmall<kFf>>(e, p, h, y, s);
+        else if (p.pairs < kMxWide) nv_down_one<kFf, NvMid<kFf>>(e, p, h, y, s);
+        else nv_down_one<kFf, NvWide<kFf>>(e, p, h, y, s);
+    }
 #endif
     check("moe down_tile");
 }

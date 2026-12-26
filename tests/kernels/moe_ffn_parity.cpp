@@ -483,8 +483,8 @@ int main() {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
-                    const long exp_fp = exp_pdl - 1;
+                    const long exp_pdl = BASALT_CUDA_CC < 90 ? 0 : (n == 1 && !is_compact) ? 2 : 3;   // plain launches below sm_90
+                    const long exp_fp = std::max(exp_pdl - 1, 0L);
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                     const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
@@ -557,7 +557,7 @@ int main() {
                 std::vector<float> y1, h1;
                 run_for(ex256, dtb256, dgx_ext, F256, 5, 1,
                         std::vector<int32_t>(all256.begin() + 5 * K, all256.begin() + 6 * K), y1, h1);
-                for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 128}, {0, 160}}) {
+                for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 64}, {0, 128}, {0, 160}}) {
                     std::vector<float> yy, hh;
                     run_for(ex256, dtb256, dgx_ext, F256, t0, n,
                             std::vector<int32_t>(all256.begin() + (size_t) t0 * K, all256.begin() + (size_t) (t0 + n) * K),
@@ -570,7 +570,7 @@ int main() {
                     bad_256 += !same;
                 }
             }
-            for (const int n : {1, 8, 128, 160}) {
+            for (const int n : {1, 8, 64, 128, 160}) {
                 const std::vector<int32_t> gi(all256.begin(), all256.begin() + (size_t) n * K);
                 std::vector<float> y_plain, h_plain, y_pdl, h_pdl, y_fp, h_fp;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_plain, h_plain, false, false);
@@ -580,8 +580,8 @@ int main() {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
-                const long exp_fp = exp_pdl - 1;
+                const long exp_pdl = BASALT_CUDA_CC < 90 ? 0 : (n == 1 && !is_compact) ? 2 : 3;   // plain launches below sm_90
+                const long exp_fp = std::max(exp_pdl - 1, 0L);
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                 const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
